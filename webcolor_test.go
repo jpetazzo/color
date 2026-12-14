@@ -1,9 +1,14 @@
 package main
 
 import (
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -52,5 +57,86 @@ func TestProgress(t *testing.T) {
 	identity, waiting, done := strings.Index(body, "serving /"), strings.Index(body, "⏳"), strings.Index(body, "✅ 0.3/0.3s\n")
 	if identity < 0 || waiting < identity || done < strings.LastIndex(body, "⏳") {
 		t.Errorf("unexpected output: %q", body)
+	}
+}
+
+// Run the real server in a subprocess, since it's supposed to exit.
+func TestMain(m *testing.M) {
+	if os.Getenv("RUN_SERVER") != "" {
+		main()
+	}
+	os.Exit(m.Run())
+}
+
+func TestSignals(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		for _, behavior := range []string{"exit", "ignore", "drain"} {
+			t.Run(behavior+"/"+sig.String(), func(t *testing.T) { testSignal(t, sig, behavior) })
+		}
+	}
+}
+
+func testSignal(t *testing.T, sig syscall.Signal, behavior string) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	listener.Close()
+	url := "http://127.0.0.1:" + port
+
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "RUN_SERVER=1", "GORACE=atexit_sleep_ms=0", "PORT="+port, "SIGNAL_BEHAVIOR="+behavior,
+		"REQUEST_DURATION=600ms", "CONCURRENCY_LIMIT=1", "QUEUE_LENGTH=max")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	// This also leaves an idle keep-alive connection, which shouldn't block draining.
+	for i := 0; ; i++ {
+		if resp, err := http.Get(url + "/alivez"); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			break
+		} else if i == 100 {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// One request before the signal, one after (which gets queued).
+	complete := make(chan bool, 2)
+	request := func() {
+		resp, err := http.Get(url)
+		if err != nil {
+			complete <- false
+			return
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		complete <- err == nil && strings.Contains(string(body), "</html>")
+	}
+	go request()
+	time.Sleep(200 * time.Millisecond)
+	cmd.Process.Signal(sig)
+	time.Sleep(100 * time.Millisecond)
+	go request()
+	for i := 0; i < 2; i++ {
+		if ok := <-complete; ok != (behavior != "exit") {
+			t.Errorf("request %d: complete=%v", i, ok)
+		}
+	}
+
+	select {
+	case err := <-exited:
+		if behavior == "ignore" || (behavior == "drain") != (err == nil) {
+			t.Errorf("server exited: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		if behavior != "ignore" {
+			t.Error("server is still running")
+		}
 	}
 }

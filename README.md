@@ -30,12 +30,16 @@ Everything is configured with environment variables:
 | `PORT` | `80` | Port to listen on. |
 | `REQUEST_DURATION` | `0` | How long each request takes (e.g. `3s`, `2.5s`, `500ms`). |
 | `UPDATE_INTERVAL` | `100ms` | When the request is not instantaneous, send an update at that interval. |
-| `CONCURRENCY_LIMIT` | `max` | How many requests can be served at the same time (at least `1`), or `max` for no limit. Idle keep-alive connections don't count. |
-| `QUEUE_LENGTH` | `max` | How many requests can be queued when the concurrency limit is reached: `0` to reject extra requests immediately, `max` for no limit. |
+| `CONCURRENCY_LIMIT` | `max` | How many requests can be served at the same time (at least `1`), or `max` for no limit. |
+| `QUEUE_LENGTH` | `max` | How many requests can be queued when the concurrency limit is reached. |
+| `SIGNAL_BEHAVIOR` | `exit` | What to do on `SIGINT` and `SIGTERM`: `exit` immediately, `ignore` the signal, or `drain`, |
 
 Notes:
 - "updates" are streamed to the client, and should show up in a web browser or with curl;
-- requests that are rejected get a 503 error.
+- requests that are rejected get a 503 error;
+- idle keep-alive connections don't count as "active";
+- setting the queue length to zero means that requests that can't be processed immediately are immediately rejected;
+- when draining, new requests are still accepted (and will delay the exit); queued requests count as active, but special routes (see below) and idle keep-alive connections do not.
 
 ## Special routes
 

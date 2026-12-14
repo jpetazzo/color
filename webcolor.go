@@ -1,15 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -259,6 +262,39 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	logRequest(r, event)
 }
 
+func handleSignals(behavior string, server *http.Server) {
+	switch behavior {
+	case "exit":
+		// Keep the default behavior of the go runtime,
+		// aka immediately exit.
+	case "ignore":
+		signal.Ignore(syscall.SIGINT, syscall.SIGTERM)
+	case "drain":
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+		go drain(signals, server)
+	default:
+		fatal("SIGNAL_BEHAVIOR", behavior, "exit, ignore, or drain")
+	}
+}
+
+// When receiving a signal, wait until there are no active requests, then exit.
+func drain(signals chan os.Signal, server *http.Server) {
+	fmt.Printf("Received signal (%s), draining.\n", <-signals)
+	// Wait until there are no more requests (in queue or being served)
+	for len(queue) > 0 || len(serving) > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Shutdown stops accepting new connections and waits
+	// until all the responses have been completely sent.
+	// (Note: we don't call Shutdown right away in this
+	// function because it would stop listening to new
+	// connections, and we want to allow that.)
+	server.Shutdown(context.Background())
+	fmt.Println("No active requests, exiting.")
+	os.Exit(0)
+}
+
 func main() {
 	port := getEnv("PORT", "80")
 	duration = getDuration("REQUEST_DURATION", "0")
@@ -268,14 +304,22 @@ func main() {
 	}
 	serving = getSlots("CONCURRENCY_LIMIT", "max", 1)
 	queue = getSlots("QUEUE_LENGTH", "max", 0)
+	server := &http.Server{Addr: ":" + port}
+	handleSignals(getEnv("SIGNAL_BEHAVIOR", "exit"), server)
 	fmt.Printf("Starting HTTP server (%s/%s) listening on port %s.\n", runtime.GOOS, runtime.GOARCH, port)
 	http.HandleFunc("/", defaultHandler)
 	http.HandleFunc("/alivez", alivez)
 	http.HandleFunc("/readyz", readyz)
 	http.HandleFunc("/status", status)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
+	if err := server.ListenAndServe(); err != http.ErrServerClosed {
 		fmt.Printf("Couldn't create server on port %s (%s).\n", port, err)
 		fmt.Printf("You can change the port by setting the PORT environment variable.\n")
 		os.Exit(1)
 	}
+	// If we reach that line, it means that the server is shutting down
+	// (thanks to our signal handler). We need to make sure that the
+	// server's goroutines keep running (to finish active requests)
+	// so we call select {} here. Our drain() function will call Exit()
+	// when all requests are done.
+	select {}
 }
