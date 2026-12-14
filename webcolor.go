@@ -13,15 +13,47 @@ import (
 	"time"
 )
 
+// We replace all the "\n" in the header with "\r".
 // "\r" means "return to the beginning of the line" (without going to the
 // next line), which means that each line will overwrite the previous one.
-// (The HTML tags won't be visible in the terminal when querying with curl.)
-const header = `<!DOCTYPE html>` + "\r" +
-	`<html>` + "\r" +
-	`<body style="background: %s; text-align: center;">` + "\r" +
-	`<div style="padding: 4em;"></div>` + "\r" +
-	`<span style="padding: 4em; background: %s;">` + "\r" +
-	`<span style="padding: 2px; background: white;">` + "\r" +
+// The result is that all the styles, HTML tags, etc will be hidden when
+// accessing the web server with curl.
+// Note: make sure that the lines below aren't too wide. If they are wider
+// than the terminal, it will go to the next line, and \r will erase the
+// partial next line instead of the whole line.
+var header = strings.ReplaceAll(`<!DOCTYPE html>
+<html>
+<style>
+body {
+  background: %s;
+  text-align: center;
+}
+div { padding: 4em; }
+span {
+  background: %s;
+  padding: 4em;
+}
+span span {
+  background: white;
+  padding: 2px;
+}
+/* Progress messages */
+p {
+  background: white;
+  margin: 1em auto;
+  width: 9em;
+  position: relative;
+}
+/* Only show the last one */
+p:not(:last-child) {
+  display: none;
+}
+</style>
+<body>
+<div></div>
+<span>
+<span>
+`, "\n", "\r") +
 	`%sThis is %s on %s/%s, serving %s for %s.` + "\n" +
 	`</span>` + "\r" +
 	`</span>` + "\r"
@@ -31,16 +63,13 @@ const footer = `</body>` + "\r" +
 	`</html>` + "\r" +
 	`       ` + "\r"
 
-// In the browser, draw each progress message on top of the previous one.
-const progressStyle = `<style>p{background:white;margin:1em auto;width:9em;position:relative}` + "\r" +
-	`p:not(:last-child){display:none}</style>` + "\r"
-
-// curl only flushes its output to the terminal on \n, so each progress message
-// ends with \n, and then we move the cursor back up. The escape sequence (and the
-// padding that erases longer lines) are in an HTML comment to hide them from browsers.
-const progressBegin = `<p>` + "\r" + `⏳ %[1]s<!--` + "\r" + `⏳ %-70[1]s` + "\n"
-const progressEnd = "\x1b[A" + `-->`
-const progressDone = `<p>` + "\r" + `⌛ %s` + "\n"
+// By default, curl only flushes its output to the terminal on \n.
+// So, each message ends with \n, and the following message moves
+// the cursor back up, and overwrites the previous message.
+// The cursor movement sequence is inside the <p> tag so that
+// browsers don't show it.
+//(Note: that's a bogus attribute, but it shouldn't be a problem.)
+const progressFormat = `<p ` + "\r\x1b[A\x1b[J" + `>` + "\r" + `%s %.1f/%gs` + "\n"
 
 var (
 	duration time.Duration
@@ -99,21 +128,22 @@ func showProgress(w http.ResponseWriter, r *http.Request) bool {
 	done := time.After(duration)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	w.Write([]byte(progressStyle))
-	progress := func() string {
-		return fmt.Sprintf("%.1f/%gs", time.Since(start).Seconds(), duration.Seconds())
+	// Each progress message erases the previous line.
+	// Go to a new line so that we don't erase the first line.
+	w.Write([]byte("\n"))
+	progress := func(emoji string) {
+		fmt.Fprintf(w, progressFormat, emoji, time.Since(start).Seconds(), duration.Seconds())
 	}
 	for {
-		fmt.Fprintf(w, progressBegin, progress())
+		progress("⏳")
 		w.(http.Flusher).Flush()
 		select {
 		case <-r.Context().Done():
 			return false
 		case <-done:
-			fmt.Fprintf(w, progressEnd+progressDone, progress())
+			progress("✅")
 			return true
 		case <-ticker.C:
-			w.Write([]byte(progressEnd))
 		}
 	}
 }

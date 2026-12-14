@@ -46,10 +46,10 @@ func TestLimit(t *testing.T) {
 func TestProgress(t *testing.T) {
 	duration, interval = 300*time.Millisecond, 50*time.Millisecond
 	body := get(serve).Body.String()
-	if n := strings.Count(body, "<p>"); n < 3 || n != strings.Count(body, "-->")+1 {
+	if n := strings.Count(body, "<p "); n < 3 {
 		t.Errorf("unexpected progress output: %q", body)
 	}
-	identity, waiting, done := strings.Index(body, "serving /"), strings.Index(body, "⏳"), strings.Index(body, "⌛ 0.3/0.3s\n")
+	identity, waiting, done := strings.Index(body, "serving /"), strings.Index(body, "⏳"), strings.Index(body, "✅ 0.3/0.3s\n")
 	if identity < 0 || waiting < identity || done < strings.LastIndex(body, "⏳") {
 		t.Errorf("unexpected output: %q", body)
 	}
