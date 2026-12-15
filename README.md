@@ -32,7 +32,13 @@ Everything is configured with environment variables:
 | `UPDATE_INTERVAL` | `100ms` | When the request is not instantaneous, send an update at that interval. |
 | `CONCURRENCY_LIMIT` | `max` | How many requests can be served at the same time (at least `1`), or `max` for no limit. |
 | `QUEUE_LENGTH` | `max` | How many requests can be queued when the concurrency limit is reached. |
-| `SIGNAL_BEHAVIOR` | `exit` | What to do on `SIGINT` and `SIGTERM`: `exit` immediately, `ignore` the signal, or `drain`, |
+| `SIGNAL_BEHAVIOR` | `exit` | What to do on `SIGINT` and `SIGTERM`: `exit` immediately, `ignore` the signal, or `drain`. |
+| `DRAIN_KEEPALIVE_STRATEGY` | `keep-open` | What to do with keep-alive connections when draining: `keep-open`, `close-idle`, or `close-after-response`. |
+
+When `SIGNAL_BEHAVIOR` is `drain`, `DRAIN_KEEPALIVE_STRATEGY` can be:
+- `keep-open`: connections remain reusable, so clients that keep sending requests can delay the exit indefinitely;
+- `close-idle`: immediately close idle connections, and close the other ones after their current response (clients sending a request at that very moment might get an error);
+- `close-after-response`: idle connections stay open, but the next response on each connection has a `Connection: close` header, and the connection is closed after that response.
 
 Notes:
 - "updates" are streamed to the client, and should show up in a web browser or with curl;

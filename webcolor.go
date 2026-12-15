@@ -85,6 +85,8 @@ var (
 	completed int64
 	aborted   int64
 	rejected  int64
+	// When true, send "Connection: close" with every response
+	closeAfterResponse atomic.Bool
 	// Effective configuration, shown in /status
 	config = map[string]string{}
 )
@@ -237,7 +239,17 @@ var emojis = map[string]string{
 	"sushi":   "🍣",
 }
 
+// If we're draining, tell the client that this connection is going down.
+func setConnectionHeader(w http.ResponseWriter) {
+	if closeAfterResponse.Load() {
+		w.Header().Set("Connection", "close")
+	}
+}
+
 func serve(w http.ResponseWriter, r *http.Request) {
+	// Add the "connection: close" header if we received a signal
+	// while the request was queued.
+	setConnectionHeader(w)
 	hostname := os.Getenv("HOSTNAME")
 	namespace := getNamespace()
 	displayName := hostname
@@ -262,7 +274,12 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	logRequest(r, event)
 }
 
-func handleSignals(behavior string, server *http.Server) {
+func handleSignals(behavior string, keepalive string, server *http.Server) {
+	switch keepalive {
+	case "keep-open", "close-idle", "close-after-response":
+	default:
+		fatal("DRAIN_KEEPALIVE_STRATEGY", keepalive, "keep-open, close-idle, or close-after-response")
+	}
 	switch behavior {
 	case "exit":
 		// Keep the default behavior of the go runtime,
@@ -272,15 +289,23 @@ func handleSignals(behavior string, server *http.Server) {
 	case "drain":
 		signals := make(chan os.Signal, 1)
 		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-		go drain(signals, server)
+		go drain(signals, keepalive, server)
 	default:
 		fatal("SIGNAL_BEHAVIOR", behavior, "exit, ignore, or drain")
 	}
 }
 
 // When receiving a signal, wait until there are no active requests, then exit.
-func drain(signals chan os.Signal, server *http.Server) {
+func drain(signals chan os.Signal, keepalive string, server *http.Server) {
 	fmt.Printf("Received signal (%s), draining.\n", <-signals)
+	switch keepalive {
+	case "close-idle":
+		// This closes idle connections right now, and
+		// the other ones after their current response.
+		server.SetKeepAlivesEnabled(false)
+	case "close-after-response":
+		closeAfterResponse.Store(true)
+	}
 	// Wait until there are no more requests (in queue or being served)
 	for len(queue) > 0 || len(serving) > 0 {
 		time.Sleep(10 * time.Millisecond)
@@ -304,8 +329,17 @@ func main() {
 	}
 	serving = getSlots("CONCURRENCY_LIMIT", "max", 1)
 	queue = getSlots("QUEUE_LENGTH", "max", 0)
-	server := &http.Server{Addr: ":" + port}
-	handleSignals(getEnv("SIGNAL_BEHAVIOR", "exit"), server)
+	server := &http.Server{
+		Addr: ":" + port,
+		// Wrap the handler so that we automatically add the
+		// "connection: close" header if/when we receive a
+		// signal and need to terminate keepalive connections.
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			setConnectionHeader(w)
+			http.DefaultServeMux.ServeHTTP(w, r)
+		}),
+	}
+	handleSignals(getEnv("SIGNAL_BEHAVIOR", "exit"), getEnv("DRAIN_KEEPALIVE_STRATEGY", "keep-open"), server)
 	fmt.Printf("Starting HTTP server (%s/%s) listening on port %s.\n", runtime.GOOS, runtime.GOARCH, port)
 	http.HandleFunc("/", defaultHandler)
 	http.HandleFunc("/alivez", alivez)
